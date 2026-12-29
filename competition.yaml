@@ -1,0 +1,27 @@
+#I'm going to make this competition infrastructure a whole lot more flexible by editing solely this YAML file to specify an entirely different competition type
+name: limited-resources
+title: Limited Resources Challenge #what is shown on the website
+
+upload:
+  allow: [.py, .json, .csv, .txt, .h5, .safetensors, .onnx]
+  max_files: 20
+  max_mb: 5
+
+runner:  # limits on the runner lambda. Just for security this is a lot more restricted than it should be.
+  packages: [numpy, pandas, scikit-learn]
+  seconds: 60
+  memory_mb: 1024
+  max_output_mb: 20
+
+steps:
+  - run: main.py
+    in: data/inputs.csv
+    out: output.csv
+
+scoring:
+  script: score.py
+  best: lowest  # or highest
+  settings: # score.py's scorefunction parameters
+    per_second: 0.02
+    per_memory_gb: 0.22
+    per_upload_mb: 0.04
