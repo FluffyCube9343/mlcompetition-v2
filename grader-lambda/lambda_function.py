@@ -67,7 +67,7 @@ def _record_best_score(team, score, breakdown):  #conditional write: only overwr
                 "breakdown": breakdown,
                 "updated_at": int(time.time()),
             }),
-            ConditionExpression="attribute_not_exists(team) OR score < :new",
+            ConditionExpression="attribute_not_exists(team) OR score > :new",
             ExpressionAttributeValues=_to_decimal({":new": score}),
         )
         return True
