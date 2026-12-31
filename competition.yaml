@@ -1,14 +1,22 @@
 #I'm going to make this competition infrastructure a whole lot more flexible by editing solely this YAML file to specify an entirely different competition type
 name: limited-resources
 title: Limited Resources Challenge #what is shown on the website
+description: >
+  You get four numbers per row and have to predict a fifth. Score is based on prediction error, then a penalty for runtime, memory, and upload size.
+  The goal is to maximize your prediction accuracy while using the least amount of compute resources.
 
 upload:
-  allow: [.py, .json, .csv, .txt, .h5, .safetensors, .onnx]
+  allow: [.py, .json, .csv, .txt]
   max_files: 20
   max_mb: 5
 
+submissions:
+  every_minutes: 5  # one submission per team every 5 minutes
+  max_total: 30     # per team, only scored ones count
+
 runner:  # limits on the runner lambda. Just for security this is a lot more restricted than it should be.
   packages: [numpy, pandas, scikit-learn]
+  isolation: true   # a new machine for every run
   seconds: 60
   memory_mb: 1024
   max_output_mb: 20
@@ -16,15 +24,20 @@ runner:  # limits on the runner lambda. Just for security this is a lot more res
 steps:
   - file: main.py # what file
     call: readData  # what function
-    in: data/inputs.csv # what data
+    in: data/test/test_inputs.csv # what data
     out: predictions # dictionary name for the results... always a dictionary
-    returns: [prediction]  #must have this key
-
+    returns:  #must have these keys. [prediction] works too, without descriptions
+      prediction: your guess for the fifth number
+    # describe:   # optional, explains the columns of `in` on the website
+    #   param1: what param1 is
 
 scoring:
-  script: score.py
+  script: grader-lambda/score.py
   best: lowest  # or highest
   settings: # score.py's scorefunction parameters
-    per_second: 0.02
-    per_memory_gb: 0.22
-    per_upload_mb: 0.04
+    per_error: 50 #0.02 (of 1) error doubles
+    per_second: 0.25 #4 seconds to double
+    per_memory_gb: 10.24 #100 mb to double
+    per_upload_mb: 0.1 #1 MB to double
+
+#scoring determined on good linear model > good scikit model > mediocre linear model > guessing

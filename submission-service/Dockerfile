@@ -1,13 +1,10 @@
-# Submission endpoint container; deployed on ECS Fargate by deploy-web.sh.
-# Its task role needs ONLY lambda:InvokeFunction on the grader - see README.
+# The website. deploy-web.sh passes the competition in as a setting, so this image
+# is the same for every competition.
 FROM python:3.12-slim
-
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY app.py .
-COPY index.html .
-
-# port 80: the task's security group opens plain http on 80, no ALB in front
+COPY app.py index.html ./
 EXPOSE 80
-CMD ["gunicorn", "--bind", "0.0.0.0:80", "--timeout", "900", "app:app"]
+# threads: each submission holds a connection open while it's graded
+CMD ["gunicorn", "--bind", "0.0.0.0:80", "--threads", "64", "--timeout", "900", "app:app"]

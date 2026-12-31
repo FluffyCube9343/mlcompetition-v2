@@ -1,110 +1,200 @@
-#this stages/runs the program submission: files land in /tmp/submission, main.py gets exec'd
-#assumes readData(row) exists; loadModel(base_dir) is optional but should be there to load a model if needed
-#main.py runs with the submission dir as cwd, so siblings open by plain name
+# The runner's main process. Runs ONE step of ONE submission:
+# clean, download, start wrapper.py, watch it, kill it, upload the results, clean.
+#
+# It has no AWS permissions. It gets temporary links to exactly the files it needs,
+# and never passes them on to the team's code.
 
-import base64
-import math
+import ctypes
+import json
 import os
-import re
 import resource
 import shutil
 import signal
+import stat
+import subprocess
 import sys
+import time
+import urllib.request
 
-WORKDIR = "/tmp/submission"
-ENTRY_POINT = "main.py"
+HERE = os.path.dirname(os.path.abspath(__file__))
+ON_LAMBDA = "AWS_LAMBDA_FUNCTION_NAME" in os.environ
+SCRATCH = "/tmp/run"
+WORK = f"{SCRATCH}/work"            # the team's files; their code runs in here
+RESULTS = f"{SCRATCH}/results.jsonl"
+ERROR = f"{SCRATCH}/error"
+PRINTED = f"{SCRATCH}/printed"
+MAX_PRINTED = 100_000               # bytes of the team's printed output to keep
 
-MAX_SECONDS_PER_ROW = 5          # per-row guard so a slow loop can't eat the whole timeout
-MAX_PREDICTIONS = 1_000_000      # sanity cap on dataset size
-MAX_FILES = 20
-REFUSED_EXTENSIONS = {".pkl", ".pickle", ".joblib"}  # pickle = code execution
-_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-
-
-#one readData(row) call exceeded MAX_SECONDS_PER_ROW
-class RowTimeout(Exception):
-    pass
-
-
-def _alarm_handler(signum, frame):
-    raise RowTimeout()
+PR_SET_DUMPABLE, PR_SET_CHILD_SUBREAPER = 4, 36
 
 
-def _peak_memory_mb():
-    # ru_maxrss is kilobytes on Linux
-    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+def harden():
+    libc = ctypes.CDLL(None, use_errno=True)
+    # the team's code can't read this process's memory or environment
+    if libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
+        raise RuntimeError("could not protect the runner process")
+    # processes the team leaves behind come back to us, so we can find and kill them
+    if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+        raise RuntimeError("could not take over orphaned processes")
 
 
-def _stage_files(files):  #write the submission into a fresh working directory, return main.py's path
-    if len(files) > MAX_FILES:
-        raise ValueError(f"too many files (max {MAX_FILES})")
-
-    # warm containers reuse /tmp - wipe the last team's files
-    shutil.rmtree(WORKDIR, ignore_errors=True)
-    os.makedirs(WORKDIR)
-
-    names = set()
-    for f in files:
-        name = f["name"]
-        if not _NAME_RE.match(name):
-            raise ValueError(f"bad filename {name!r}")
-        if name in names:
-            raise ValueError(f"duplicate file: {name}")
-        names.add(name)
-        if os.path.splitext(name)[1].lower() in REFUSED_EXTENSIONS:
-            raise ValueError(f"{name}: pickle files are refused")
-        with open(os.path.join(WORKDIR, name), "wb") as out:
-            out.write(base64.b64decode(f["b64"]))
-
-    if ENTRY_POINT not in names:
-        raise ValueError(f"submission must include {ENTRY_POINT}")
-    return os.path.join(WORKDIR, ENTRY_POINT)
+def descendants():
+    parents = {}
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                parents[int(pid)] = int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, IndexError):
+            pass
+    found, frontier = [], {os.getpid()}
+    while frontier:
+        frontier = {pid for pid, parent in parents.items() if parent in frontier}
+        found += frontier
+    return found
 
 
-def _load_submission(main_path):  #exec main.py (cwd = submission dir, sibling imports work) and return readData
-    os.chdir(WORKDIR)
-    if WORKDIR not in sys.path:
-        sys.path.insert(0, WORKDIR)
+def memory_in_use(pids):
+    pages = 0
+    for pid in pids:
+        try:
+            with open(f"/proc/{pid}/statm") as f:
+                pages += int(f.read().split()[1])
+        except (OSError, IndexError):
+            pass
+    return pages * resource.getpagesize() / 1048576
 
-    with open(main_path, "r", encoding="utf-8") as f:
-        source = f.read()
 
-    # __name__ = "__main__" so scripts behave like `python main.py`
-    namespace = {"__name__": "__main__", "__file__": main_path}
-    exec(compile(source, main_path, "exec"), namespace)
+def kill_everything():
+    for _ in range(200):
+        for pid in descendants():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            while os.waitpid(-1, os.WNOHANG)[0]:
+                pass
+        except ChildProcessError:
+            return
+        time.sleep(0.01)
+    os._exit(1)  # something won't die: AWS replaces this whole environment
 
-    load_model = namespace.get("loadModel")
-    if callable(load_model):
-        load_model(WORKDIR)
 
-    read_data = namespace.get("readData")
-    if not callable(read_data):
-        raise ValueError("main.py must define a callable readData(row)")
-    return read_data
+def wipe():
+    base = "/tmp" if ON_LAMBDA else SCRATCH
+    os.makedirs(base, exist_ok=True)
+    for entry in os.scandir(base):
+        if entry.is_dir(follow_symlinks=False):
+            shutil.rmtree(entry.path, ignore_errors=True)
+        else:
+            os.unlink(entry.path)
+    if ON_LAMBDA and os.listdir("/tmp"):
+        os._exit(1)
+
+
+def download(link, path):
+    with urllib.request.urlopen(link, timeout=30) as r, open(path, "wb") as f:
+        shutil.copyfileobj(r, f)
+
+
+def upload(path, link):
+    with open(path, "rb") as f:
+        request = urllib.request.Request(link, data=f, method="PUT", headers={
+            "Content-Length": str(os.path.getsize(path)),
+            "Content-Type": "application/octet-stream"})
+        urllib.request.urlopen(request, timeout=60).close()
+
+
+def is_plain_file(path):
+    # the team's code could leave a shortcut to some other file here
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode) and os.path.realpath(path) == path
+    except OSError:
+        return False
+
+
+def read_text(path, limit, tail=False):
+    if not is_plain_file(path):
+        return ""
+    with open(path, "rb") as f:
+        if tail:
+            f.seek(max(0, os.path.getsize(path) - limit))
+        return f.read(limit).decode("utf-8", "replace").strip()
+
+
+def run_team_code(step, input_path, limits):
+    """Returns (seconds, memory_mb, error or None)."""
+    seconds, memory_mb = limits["seconds"], limits["memory_mb"]
+    file_cap = int(limits["max_output_mb"] * 1048576)
+
+    def child_limits():
+        resource.setrlimit(resource.RLIMIT_FSIZE, (file_cap, file_cap))
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+
+    # built from scratch, so no AWS keys are passed on
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": WORK, "TMPDIR": WORK,
+           "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUNBUFFERED": "1"}
+    if "LD_LIBRARY_PATH" in os.environ:
+        env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
+    job = json.dumps({"file": step["file"], "call": step["call"], "returns": step["returns"],
+                      "input": input_path, "results": RESULTS, "error": ERROR})
+
+    error, peak, next_check = None, 0.0, 0.0
+    with open(PRINTED, "wb") as printed:
+        start = time.monotonic()
+        child = subprocess.Popen(
+            [sys.executable, f"{HERE}/wrapper.py", job], cwd=WORK, env=env,
+            stdin=subprocess.DEVNULL, stdout=printed, stderr=subprocess.STDOUT,
+            start_new_session=True, preexec_fn=child_limits)
+        try:
+            while True:
+                pid, status, usage = os.wait4(child.pid, os.WNOHANG)
+                elapsed = time.monotonic() - start
+                if pid:
+                    child.returncode = os.waitstatus_to_exitcode(status)
+                    peak = max(peak, usage.ru_maxrss / 1024)
+                    if child.returncode:
+                        error = read_text(ERROR, 1000) or f"{step['file']} stopped unexpectedly"
+                    break
+                if elapsed > seconds:
+                    error = f"over the {seconds} second limit"
+                    break
+                if elapsed >= next_check:
+                    peak = max(peak, memory_in_use(descendants()))
+                    next_check = elapsed + 0.02
+                if peak > memory_mb:
+                    break
+                time.sleep(0.002)
+        finally:
+            kill_everything()
+            if child.returncode is None:
+                child.returncode = -9
+    if peak > memory_mb:
+        error = f"over the {memory_mb} MB memory limit"
+    if not error:
+        if not is_plain_file(RESULTS):
+            error = "the results file is missing or was tampered with"
+        elif os.path.getsize(RESULTS) > file_cap:
+            error = f"results are over the {limits['max_output_mb']} MB limit"
+    return round(elapsed, 3), round(peak, 1), error
 
 
 def handler(event, context):
-    rows = event["rows"]  # features only, never labels
-    if len(rows) > MAX_PREDICTIONS:
-        raise ValueError("row count exceeds sanity cap")
+    harden()
+    kill_everything()
+    wipe()
+    try:
+        os.makedirs(WORK)
+        for f in event["team_files"]:
+            download(f["read_link"], f"{WORK}/{f['name']}")
+        # keep the ending: the wrapper picks the reader from it
+        input_path = f"{SCRATCH}/input{os.path.splitext(event['input']['name'])[1]}"
+        download(event["input"]["read_link"], input_path)
 
-    main_path = _stage_files(event["files"])
-    read_data = _load_submission(main_path)
-
-    # per-row alarm: a fairness guard, not the isolation boundary
-    signal.signal(signal.SIGALRM, _alarm_handler)
-    predictions = []
-    for row in rows:
-        signal.alarm(MAX_SECONDS_PER_ROW)
-        try:
-            value = float(read_data(row))
-        finally:
-            signal.alarm(0)
-        if not math.isfinite(value):
-            raise ValueError("readData returned a non-finite score")
-        predictions.append(value)
-
-    return {
-        "predictions": predictions,
-        "peak_memory_mb": round(_peak_memory_mb(), 2),
-    }
+        seconds, memory_mb, error = run_team_code(event, input_path, event["limits"])
+        if not error:
+            upload(RESULTS, event["write_link"])
+        return {"ok": error is None, "seconds": seconds, "memory_mb": memory_mb,
+                "error": error, "printed": read_text(PRINTED, MAX_PRINTED, tail=True)}
+    finally:
+        wipe()

@@ -3,7 +3,7 @@
 # deploy-web.sh - put the submission service on ECS Fargate with a public IP.
 # Idempotent: every step is create-or-update, safe to re-run.
 #
-# Run AFTER deploy.sh - this reuses the competition-submission-role it makes.
+# Run AFTER deploy.sh, and again whenever competition.yaml or data/ changes.
 #
 # Usage:
 #   ./deploy-web.sh                 # deploy to us-east-1
@@ -13,6 +13,7 @@
 # competition day, then ./kill-web.sh after - idle time is real money.
 
 set -euo pipefail
+export AWS_PAGER="" PYTHONDONTWRITEBYTECODE=1
 
 cd "$(dirname "$0")"  # behave the same no matter where it is invoked from
 
@@ -30,8 +31,12 @@ SUBMISSION_ROLE="competition-submission-role"
 GRADER_FN="competition-grader"
 PORT=80
 
+echo "==> Checking competition.yaml"
+python3 tools/config.py
+
 echo "==> Resolving AWS account"
 ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
+BUCKET="competition-files-${ACCOUNT_ID}-${REGION}"
 IMAGE_URI="${ACCOUNT_ID}.dkr.ecr.${REGION}.amazonaws.com/${WEB_REPO}:latest"
 echo "    account: ${ACCOUNT_ID}  region: ${REGION}"
 
@@ -54,7 +59,7 @@ aws ecr get-login-password --region "$REGION" \
   | docker login --username AWS --password-stdin "${ACCOUNT_ID}.dkr.ecr.${REGION}.amazonaws.com"
 
 # force x86_64: Fargate defaults to amd64 and a plain build on Apple Silicon produces arm64
-docker build --platform linux/amd64 -t "${WEB_REPO}:latest" submission-service/
+docker build --provenance=false --sbom=false --platform linux/amd64 -t "${WEB_REPO}:latest" submission-service/
 docker tag "${WEB_REPO}:latest" "$IMAGE_URI"
 docker push "$IMAGE_URI"
 echo "    pushed ${IMAGE_URI}"
@@ -108,7 +113,7 @@ else
   echo "    security group already exists: ${SG_ID}"
 fi
 
-# open inbound http to the world: in-person event, open submission mode (see README)
+# open inbound http to the world: in-person event, anyone with the link can submit
 if ! aws ec2 describe-security-groups --group-ids "$SG_ID" --region "$REGION" \
     --query "SecurityGroups[0].IpPermissions[?FromPort==\`${PORT}\` && ToPort==\`${PORT}\` && IpProtocol=='tcp']" \
     --output text | grep -q .; then
@@ -127,36 +132,26 @@ else
   echo "    cluster created"
 fi
 
-# smallest Fargate shape: the app just forwards uploads to the grader
-TASK_DEF="$(cat <<EOF
-{
-  "family": "${TASK_FAMILY}",
-  "requiresCompatibilities": ["FARGATE"],
-  "networkMode": "awsvpc",
-  "cpu": "256",
-  "memory": "512",
-  "taskRoleArn": "arn:aws:iam::${ACCOUNT_ID}:role/${SUBMISSION_ROLE}",
-  "executionRoleArn": "arn:aws:iam::${ACCOUNT_ID}:role/${EXEC_ROLE}",
-  "containerDefinitions": [
-    {
-      "name": "web",
-      "image": "${IMAGE_URI}",
-      "essential": true,
-      "portMappings": [{"containerPort": ${PORT}, "protocol": "tcp"}],
-      "environment": [{"name": "GRADER_FUNCTION_NAME", "value": "${GRADER_FN}"}],
-      "logConfiguration": {
-        "logDriver": "awslogs",
-        "options": {
-          "awslogs-group": "${LOG_GROUP}",
-          "awslogs-region": "${REGION}",
-          "awslogs-stream-prefix": "web"
-        }
-      }
-    }
-  ]
-}
-EOF
-)"
+# the smallest size is enough: the website only passes files along.
+# Python writes this so the text in competition.yaml is always escaped correctly.
+TASK_DEF="$(python3 tools/config.py --json | IMAGE="$IMAGE_URI" BUCKET="$BUCKET" REGION="$REGION" \
+  FAMILY="$TASK_FAMILY" LOGS="$LOG_GROUP" GRADER="$GRADER_FN" PORT="$PORT" \
+  TASK_ROLE="arn:aws:iam::${ACCOUNT_ID}:role/${SUBMISSION_ROLE}" \
+  EXEC_ROLE="arn:aws:iam::${ACCOUNT_ID}:role/${EXEC_ROLE}" python3 -c '
+import json, os, sys
+e = os.environ
+settings = {"COMPETITION": sys.stdin.read().strip(), "BUCKET": e["BUCKET"], "AWS_REGION": e["REGION"],
+            "GRADER_FUNCTION_NAME": e["GRADER"], "TEAMS_TABLE": "competition-teams"}
+print(json.dumps({
+    "family": e["FAMILY"], "requiresCompatibilities": ["FARGATE"], "networkMode": "awsvpc",
+    "cpu": "256", "memory": "512", "taskRoleArn": e["TASK_ROLE"], "executionRoleArn": e["EXEC_ROLE"],
+    "containerDefinitions": [{
+        "name": "web", "image": e["IMAGE"], "essential": True,
+        "portMappings": [{"containerPort": int(e["PORT"]), "protocol": "tcp"}],
+        "environment": [{"name": k, "value": v} for k, v in settings.items()],
+        "logConfiguration": {"logDriver": "awslogs", "options": {
+            "awslogs-group": e["LOGS"], "awslogs-region": e["REGION"], "awslogs-stream-prefix": "web"}},
+    }]}))')"
 # register creates a new revision each run; create-or-update means latest revision wins
 TASK_DEF_ARN="$(aws ecs register-task-definition --cli-input-json "$TASK_DEF" --region "$REGION" \
   --query 'taskDefinition.taskDefinitionArn' --output text)"
@@ -208,7 +203,8 @@ Logs: CloudWatch log group ${LOG_GROUP} (${REGION}).
 Caveats, eyes open:
   - The IP changes if the task is replaced (redeploy, crash, stop/start).
     Re-run this script to print the fresh IP.
-  - HTTP, no TLS, open to the internet. Fine in a room on trust; see README.
+  - Anyone with the link can submit under any team name.
+  - It is plain http, so browsers will show "Not secure".
 
 When the competition ends, stop the meter: ./kill-web.sh
 ======================================================================

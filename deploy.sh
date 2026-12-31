@@ -1,236 +1,271 @@
 #!/usr/bin/env bash
 #
-# deploy.sh - stand up the competition-v2 infrastructure on AWS.
-# Idempotent: every step is create-or-update, safe to re-run.
+# deploy.sh - put the grader, runner, storage and database on AWS, as described by
+# competition.yaml. Safe to re-run, and doesn't change any files in this folder.
 #
-# Usage:
-#   ./deploy.sh                 # deploy to us-east-1
+#   ./deploy.sh                      # us-east-1
 #   REGION=us-west-2 ./deploy.sh
 #
-# Not done here on purpose (decisions, not defaults - see README):
-#   - VPC-locking the runner (console step)
-#   - the web tier lives in deploy-web.sh, not here
+# Then run ./deploy-web.sh for the website.
 
 set -euo pipefail
-
-cd "$(dirname "$0")"  # behave the same no matter where it is invoked from
+cd "$(dirname "$0")"
 
 REGION="${REGION:-us-east-1}"
+export AWS_PAGER="" PYTHONDONTWRITEBYTECODE=1
 
-# fixed names: env vars and IAM policies reference these exact strings
-TABLE_NAME="competition-scores"
-ECR_REPO="competition-runner"
-RUNNER_FN="competition-runner"
-GRADER_FN="competition-grader"
+# killall.sh uses these same names
+TEAMS="competition-teams"
+SUBMISSIONS="competition-submissions"
+REPO="competition-runner"
+RUNNER="competition-runner"
+GRADER="competition-grader"
 RUNNER_ROLE="competition-runner-role"
 GRADER_ROLE="competition-grader-role"
-SUBMISSION_ROLE="competition-submission-role"
+WEB_ROLE="competition-submission-role"
+NET="competition-runner-net"
 
-echo "==> Resolving AWS account"
-ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
-IMAGE_URI="${ACCOUNT_ID}.dkr.ecr.${REGION}.amazonaws.com/${ECR_REPO}:latest"
-echo "    account: ${ACCOUNT_ID}  region: ${REGION}"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+echo "==> [1/7] Checking"
+for tool in aws docker python3; do
+  command -v "$tool" >/dev/null || { echo "ERROR: $tool is not installed" >&2; exit 1; }
+done
+SETTINGS="$(python3 tools/config.py --shell)"
+eval "$SETTINGS"   # values are quoted by config.py
+docker info >/dev/null 2>&1 || { echo "ERROR: Docker isn't running. Start Docker Desktop first." >&2; exit 1; }
+case "$(aws lambda create-function --generate-cli-skeleton 2>/dev/null)" in
+  *TenancyConfig*) ;;
+  *) echo "ERROR: your aws command is too old for runner isolation. Update the AWS CLI." >&2; exit 1 ;;
+esac
+[ -n "$(ls -A private 2>/dev/null)" ] || echo "    note: private/ is empty, so score.py will have no answers to read"
+ACCOUNT="$(aws sts get-caller-identity --query Account --output text)"
+REGISTRY="${ACCOUNT}.dkr.ecr.${REGION}.amazonaws.com"
+IMAGE="${REGISTRY}/${REPO}:latest"
+BUCKET="competition-files-${ACCOUNT}-${REGION}"
+RUNNER_ARN="arn:aws:lambda:${REGION}:${ACCOUNT}:function:${RUNNER}"
+GRADER_ARN="arn:aws:lambda:${REGION}:${ACCOUNT}:function:${GRADER}"
+echo "    ${COMPETITION}, account ${ACCOUNT}, ${REGION}"
 
 # ---------------------------------------------------------------------------
-echo "==> [1/6] DynamoDB table: ${TABLE_NAME}"
-# one row per team and nothing else to query: hash key only, pay-per-request
-if aws dynamodb describe-table --table-name "$TABLE_NAME" --region "$REGION" >/dev/null 2>&1; then
-  echo "    table already exists - keeping it (scores are data, not config)"
-else
-  aws dynamodb create-table \
-    --table-name "$TABLE_NAME" \
-    --attribute-definitions AttributeName=team,AttributeType=S \
-    --key-schema AttributeName=team,KeyType=HASH \
-    --billing-mode PAY_PER_REQUEST \
+echo "==> [2/7] Database and file storage"
+table_exists() { aws dynamodb describe-table --table-name "$1" --region "$REGION" >/dev/null 2>&1; }
+if ! table_exists "$TEAMS"; then
+  aws dynamodb create-table --table-name "$TEAMS" --billing-mode PAY_PER_REQUEST \
+    --attribute-definitions AttributeName=competition,AttributeType=S AttributeName=team,AttributeType=S \
+    --key-schema AttributeName=competition,KeyType=HASH AttributeName=team,KeyType=RANGE \
     --region "$REGION" >/dev/null
-  aws dynamodb wait table-exists --table-name "$TABLE_NAME" --region "$REGION"
-  echo "    created"
 fi
-
-# ---------------------------------------------------------------------------
-echo "==> [2/6] ECR repo + runner image"
-# the runner needs numpy/safetensors, past the 250MB zip limit, so it ships as an image
-if ! aws ecr describe-repositories --repository-names "$ECR_REPO" --region "$REGION" >/dev/null 2>&1; then
-  aws ecr create-repository --repository-name "$ECR_REPO" --region "$REGION" >/dev/null
-  echo "    repo created"
-else
-  echo "    repo already exists"
+if ! table_exists "$SUBMISSIONS"; then
+  aws dynamodb create-table --table-name "$SUBMISSIONS" --billing-mode PAY_PER_REQUEST \
+    --attribute-definitions AttributeName=id,AttributeType=S AttributeName=team,AttributeType=S \
+      AttributeName=submitted_at,AttributeType=N \
+    --key-schema AttributeName=id,KeyType=HASH \
+    --global-secondary-indexes "IndexName=by-team,KeySchema=[{AttributeName=team,KeyType=HASH},{AttributeName=submitted_at,KeyType=RANGE}],Projection={ProjectionType=ALL}" \
+    --region "$REGION" >/dev/null
 fi
+for t in "$TEAMS" "$SUBMISSIONS"; do
+  aws dynamodb wait table-exists --table-name "$t" --region "$REGION"
+done
 
-aws ecr get-login-password --region "$REGION" \
-  | docker login --username AWS --password-stdin "${ACCOUNT_ID}.dkr.ecr.${REGION}.amazonaws.com"
-
-# force x86_64: a plain build on Apple Silicon produces an image Lambda cannot run
-docker build --provenance=false --sbom=false --platform linux/amd64 -t "${ECR_REPO}:latest" runner-lambda/
-docker tag "${ECR_REPO}:latest" "$IMAGE_URI"
-docker push "$IMAGE_URI"
-echo "    pushed ${IMAGE_URI}"
-
-# ---------------------------------------------------------------------------
-echo "==> [3/6] IAM roles (the security model - the why is in README.md)"
-# runner: logs only. grader: invoke runner + PutItem scores. submission: invoke grader.
-# policies mirror README.md - change both or neither.
-
-LAMBDA_TRUST='{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
-# the submission service may run as an ECS task or a plain EC2 instance
-SUBMISSION_TRUST='{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":["ecs-tasks.amazonaws.com","ec2.amazonaws.com"]},"Action":"sts:AssumeRole"}]}'
-
-create_role_if_missing() {
-  local role="$1" trust="$2"
-  if aws iam get-role --role-name "$role" >/dev/null 2>&1; then
-    echo "    role ${role} already exists"
+if ! aws s3api head-bucket --bucket "$BUCKET" --region "$REGION" >/dev/null 2>&1; then
+  if [ "$REGION" = "us-east-1" ]; then
+    aws s3api create-bucket --bucket "$BUCKET" --region "$REGION" >/dev/null
   else
-    aws iam create-role --role-name "$role" --assume-role-policy-document "$trust" >/dev/null
-    echo "    role ${role} created"
+    aws s3api create-bucket --bucket "$BUCKET" --region "$REGION" \
+      --create-bucket-configuration "LocationConstraint=${REGION}" >/dev/null
   fi
-}
-
-create_role_if_missing "$RUNNER_ROLE" "$LAMBDA_TRUST"
-# the runner holds no keys at all - this line IS the sandbox, keep it this way
-aws iam attach-role-policy \
-  --role-name "$RUNNER_ROLE" \
-  --policy-arn arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
-
-create_role_if_missing "$GRADER_ROLE" "$LAMBDA_TRUST"
-# put-role-policy is an upsert, so re-running converges the policy
-GRADER_POLICY="$(cat <<EOF
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {"Effect": "Allow", "Action": ["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"], "Resource": "arn:aws:logs:*:*:*"},
-    {"Effect": "Allow", "Action": "lambda:InvokeFunction", "Resource": "arn:aws:lambda:${REGION}:${ACCOUNT_ID}:function:${RUNNER_FN}"},
-    {"Effect": "Allow", "Action": "dynamodb:PutItem", "Resource": "arn:aws:dynamodb:${REGION}:${ACCOUNT_ID}:table/${TABLE_NAME}"}
-  ]
-}
-EOF
-)"
-aws iam put-role-policy --role-name "$GRADER_ROLE" --policy-name grader-policy --policy-document "$GRADER_POLICY"
-
-create_role_if_missing "$SUBMISSION_ROLE" "$SUBMISSION_TRUST"
-SUBMISSION_POLICY="$(cat <<EOF
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {"Effect": "Allow", "Action": "lambda:InvokeFunction", "Resource": "arn:aws:lambda:${REGION}:${ACCOUNT_ID}:function:${GRADER_FN}"}
-  ]
-}
-EOF
-)"
-aws iam put-role-policy --role-name "$SUBMISSION_ROLE" --policy-name submission-policy --policy-document "$SUBMISSION_POLICY"
-
-# IAM propagation is eventually consistent; a fresh role fails with "cannot be assumed"
-echo "    waiting 10s for IAM propagation"
-sleep 10
-
-# ---------------------------------------------------------------------------
-echo "==> [4/6] Runner Lambda: ${RUNNER_FN} (container image)"
-# 1GB memory (memory sizes CPU too), 15 min timeout for a full dataset pass
-RUNNER_ROLE_ARN="arn:aws:iam::${ACCOUNT_ID}:role/${RUNNER_ROLE}"
-if aws lambda get-function --function-name "$RUNNER_FN" --region "$REGION" >/dev/null 2>&1; then
-  aws lambda update-function-code --function-name "$RUNNER_FN" --image-uri "$IMAGE_URI" --region "$REGION" >/dev/null
-  # Lambda rejects a config update while a code update is still in progress
-  aws lambda wait function-updated --function-name "$RUNNER_FN" --region "$REGION"
-  aws lambda update-function-configuration --function-name "$RUNNER_FN" \
-    --memory-size 1024 --timeout 900 --role "$RUNNER_ROLE_ARN" --region "$REGION" >/dev/null
-  echo "    updated from ${IMAGE_URI}"
-else
-  aws lambda create-function \
-    --function-name "$RUNNER_FN" \
-    --package-type Image \
-    --code ImageUri="$IMAGE_URI" \
-    --role "$RUNNER_ROLE_ARN" \
-    --memory-size 1024 \
-    --timeout 900 \
-    --region "$REGION" >/dev/null
-  echo "    created from ${IMAGE_URI}"
 fi
-aws lambda wait function-active --function-name "$RUNNER_FN" --region "$REGION"
+aws s3api put-public-access-block --bucket "$BUCKET" --region "$REGION" \
+  --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+# keep the old copy if anything in the history is ever overwritten
+aws s3api put-bucket-versioning --bucket "$BUCKET" --region "$REGION" \
+  --versioning-configuration Status=Enabled
+# only data/ goes here; private/ is packed inside the grader and goes nowhere else
+aws s3 sync data "s3://${BUCKET}/competitions/${COMPETITION}/data" --delete \
+  --exclude "*.DS_Store" --region "$REGION" --only-show-errors
 
 # ---------------------------------------------------------------------------
-echo "==> [5/6] Grader Lambda: ${GRADER_FN} (zip)"
-# dataset.csv is the held-out labels, intentionally not committed - drop it in first
-if [ ! -f grader-lambda/dataset.csv ]; then
-  echo "    ERROR: grader-lambda/dataset.csv is missing." >&2
-  echo "    Drop your dataset (with a 'label' column) into grader-lambda/ and re-run." >&2
+echo "==> [3/7] Private network (no internet)"
+first() { [ "$1" = "None" ] || echo "$1"; }
+VPC="$(first "$(aws ec2 describe-vpcs --filters "Name=tag:Name,Values=${NET}" \
+  --query 'Vpcs[0].VpcId' --output text --region "$REGION")")"
+if [ -z "$VPC" ]; then
+  VPC="$(aws ec2 create-vpc --cidr-block 10.77.0.0/16 --region "$REGION" \
+    --tag-specifications "ResourceType=vpc,Tags=[{Key=Name,Value=${NET}}]" \
+    --query Vpc.VpcId --output text)"
+  aws ec2 wait vpc-available --vpc-ids "$VPC" --region "$REGION"
+fi
+
+subnets() {
+  aws ec2 describe-subnets --filters "Name=vpc-id,Values=${VPC}" \
+    --query "Subnets[].$1" --output text --region "$REGION"
+}
+HAVE="$(subnets CidrBlock)"
+i=0
+# Lambda can't use zone use1-az3
+for zone in $(aws ec2 describe-availability-zones --region "$REGION" \
+    --filters Name=zone-type,Values=availability-zone \
+    --query "AvailabilityZones[?ZoneId!='use1-az3'].ZoneName" --output text); do
+  [ "$i" -lt 2 ] || break
+  case "$HAVE" in
+    *"10.77.${i}.0/24"*) ;;
+    *) aws ec2 create-subnet --vpc-id "$VPC" --cidr-block "10.77.${i}.0/24" \
+         --availability-zone "$zone" --region "$REGION" >/dev/null ;;
+  esac
+  i=$((i + 1))
+done
+SUBNETS="$(subnets SubnetId | tr -s '[:space:]' ',' | sed 's/,$//')"
+
+# The one way out is S3, and only this bucket. Without the bucket rule, team code
+# could copy data to a bucket of its own.
+S3_ONLY="{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":\"*\",\"Action\":[\"s3:GetObject\",\"s3:PutObject\"],\"Resource\":\"arn:aws:s3:::${BUCKET}/*\"}]}"
+ENDPOINT="$(first "$(aws ec2 describe-vpc-endpoints --region "$REGION" \
+  --filters "Name=vpc-id,Values=${VPC}" Name=vpc-endpoint-state,Values=available,pending \
+  --query 'VpcEndpoints[0].VpcEndpointId' --output text)")"
+if [ -z "$ENDPOINT" ]; then
+  ROUTES="$(aws ec2 describe-route-tables --filters "Name=vpc-id,Values=${VPC}" \
+    --query 'RouteTables[0].RouteTableId' --output text --region "$REGION")"
+  aws ec2 create-vpc-endpoint --vpc-id "$VPC" --vpc-endpoint-type Gateway \
+    --service-name "com.amazonaws.${REGION}.s3" --route-table-ids "$ROUTES" \
+    --policy-document "$S3_ONLY" --region "$REGION" >/dev/null
+else
+  aws ec2 modify-vpc-endpoint --vpc-endpoint-id "$ENDPOINT" \
+    --policy-document "$S3_ONLY" --region "$REGION" >/dev/null
+fi
+
+# firewall: nothing in, and out only to S3. Runners can't talk to each other.
+SG="$(first "$(aws ec2 describe-security-groups --region "$REGION" \
+  --filters "Name=vpc-id,Values=${VPC}" "Name=group-name,Values=${NET}" \
+  --query 'SecurityGroups[0].GroupId' --output text)")"
+if [ -z "$SG" ]; then
+  SG="$(aws ec2 create-security-group --group-name "$NET" --vpc-id "$VPC" \
+    --description "competition runner, S3 only" --query GroupId --output text --region "$REGION")"
+fi
+if [ "$(aws ec2 describe-security-groups --group-ids "$SG" --region "$REGION" \
+    --query "length(SecurityGroups[0].IpPermissionsEgress[?IpProtocol=='-1'])" --output text)" != "0" ]; then
+  aws ec2 revoke-security-group-egress --group-id "$SG" --region "$REGION" \
+    --ip-permissions 'IpProtocol=-1,IpRanges=[{CidrIp=0.0.0.0/0}]' >/dev/null
+fi
+if [ "$(aws ec2 describe-security-groups --group-ids "$SG" --region "$REGION" \
+    --query "length(SecurityGroups[0].IpPermissionsEgress)" --output text)" = "0" ]; then
+  S3_LIST="$(aws ec2 describe-prefix-lists --region "$REGION" \
+    --filters "Name=prefix-list-name,Values=com.amazonaws.${REGION}.s3" \
+    --query 'PrefixLists[0].PrefixListId' --output text)"
+  aws ec2 authorize-security-group-egress --group-id "$SG" --region "$REGION" \
+    --ip-permissions "IpProtocol=tcp,FromPort=443,ToPort=443,PrefixListIds=[{PrefixListId=${S3_LIST}}]" >/dev/null
+fi
+
+GATEWAYS="$(aws ec2 describe-internet-gateways --filters "Name=attachment.vpc-id,Values=${VPC}" \
+  --query 'length(InternetGateways)' --output text --region "$REGION")"
+if [ "$GATEWAYS" != "0" ]; then
+  echo "ERROR: ${NET} has an internet gateway attached. Remove it and re-run." >&2
   exit 1
 fi
 
-GRADER_ZIP="${PWD}/grader-function.zip"
-rm -f "$GRADER_ZIP"
-if command -v zip >/dev/null 2>&1; then
-  (cd grader-lambda && zip -qr "$GRADER_ZIP" .)
-else
-  # minimal images may lack zip; python's shutil does the job
-  python3 -c "import shutil; shutil.make_archive('${GRADER_ZIP%.zip}', 'zip', 'grader-lambda')"
-fi
+# ---------------------------------------------------------------------------
+echo "==> [4/7] Permissions"
+role() {  # name, who can use it
+  aws iam get-role --role-name "$1" >/dev/null 2>&1 ||
+    aws iam create-role --role-name "$1" --assume-role-policy-document \
+      "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Service\":$2},\"Action\":\"sts:AssumeRole\"}]}" >/dev/null
+}
+allow() {  # role, policy name, statements
+  aws iam put-role-policy --role-name "$1" --policy-name "$2" \
+    --policy-document "{\"Version\":\"2012-10-17\",\"Statement\":[$3]}"
+}
+TABLES="arn:aws:dynamodb:${REGION}:${ACCOUNT}:table"
+FILES="arn:aws:s3:::${BUCKET}"
 
-GRADER_ROLE_ARN="arn:aws:iam::${ACCOUNT_ID}:role/${GRADER_ROLE}"
-GRADER_ENV="Variables={RUNNER_FUNCTION_NAME=${RUNNER_FN},SCORES_TABLE=${TABLE_NAME}}"
-if aws lambda get-function --function-name "$GRADER_FN" --region "$REGION" >/dev/null 2>&1; then
-  aws lambda update-function-code --function-name "$GRADER_FN" --zip-file "fileb://${GRADER_ZIP}" --region "$REGION" >/dev/null
-  aws lambda wait function-updated --function-name "$GRADER_FN" --region "$REGION"
-  aws lambda update-function-configuration --function-name "$GRADER_FN" \
-    --environment "$GRADER_ENV" --role "$GRADER_ROLE_ARN" --timeout 900 --region "$REGION" >/dev/null
-  echo "    updated"
-else
-  # 512MB: the grader is I/O-bound waiting on the runner; timeout matches the runner
-  aws lambda create-function \
-    --function-name "$GRADER_FN" \
-    --runtime python3.12 \
-    --handler lambda_function.handler \
-    --role "$GRADER_ROLE_ARN" \
-    --zip-file "fileb://${GRADER_ZIP}" \
-    --memory-size 512 \
-    --timeout 900 \
-    --environment "$GRADER_ENV" \
-    --region "$REGION" >/dev/null
-  echo "    created"
-fi
-aws lambda wait function-active --function-name "$GRADER_FN" --region "$REGION"
-rm -f "$GRADER_ZIP"
+role "$RUNNER_ROLE" '"lambda.amazonaws.com"'
+# Lambda needs network permissions to join the private network. The deny takes them
+# away from code running inside the runner, which leaves it with logs only.
+aws iam attach-role-policy --role-name "$RUNNER_ROLE" \
+  --policy-arn arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+allow "$RUNNER_ROLE" no-network-changes \
+  "{\"Effect\":\"Deny\",\"Action\":\"ec2:*\",\"Resource\":\"*\",\"Condition\":{\"ArnEquals\":{\"lambda:SourceFunctionArn\":\"${RUNNER_ARN}\"}}}"
+
+role "$GRADER_ROLE" '"lambda.amazonaws.com"'
+allow "$GRADER_ROLE" grader-policy \
+  "{\"Effect\":\"Allow\",\"Action\":[\"logs:CreateLogGroup\",\"logs:CreateLogStream\",\"logs:PutLogEvents\"],\"Resource\":\"arn:aws:logs:*:*:*\"},
+   {\"Effect\":\"Allow\",\"Action\":\"lambda:InvokeFunction\",\"Resource\":\"${RUNNER_ARN}\"},
+   {\"Effect\":\"Allow\",\"Action\":[\"dynamodb:GetItem\",\"dynamodb:UpdateItem\"],\"Resource\":\"${TABLES}/${TEAMS}\"},
+   {\"Effect\":\"Allow\",\"Action\":[\"dynamodb:PutItem\",\"dynamodb:UpdateItem\"],\"Resource\":\"${TABLES}/${SUBMISSIONS}\"},
+   {\"Effect\":\"Allow\",\"Action\":\"s3:GetObject\",\"Resource\":[\"${FILES}/competitions/*\",\"${FILES}/submissions/*\"]},
+   {\"Effect\":\"Allow\",\"Action\":\"s3:PutObject\",\"Resource\":[\"${FILES}/submissions/*/results/*\",\"${FILES}/submissions/*/printed/*\"]}"
+
+role "$WEB_ROLE" '["ecs-tasks.amazonaws.com","ec2.amazonaws.com"]'
+allow "$WEB_ROLE" submission-policy \
+  "{\"Effect\":\"Allow\",\"Action\":\"lambda:InvokeFunction\",\"Resource\":\"${GRADER_ARN}\"},
+   {\"Effect\":\"Allow\",\"Action\":\"s3:PutObject\",\"Resource\":\"${FILES}/submissions/*/files/*\"},
+   {\"Effect\":\"Allow\",\"Action\":[\"dynamodb:GetItem\",\"dynamodb:Query\"],\"Resource\":\"${TABLES}/${TEAMS}\"}"
+echo "    waiting for permissions to take effect"
+sleep "${IAM_WAIT:-15}"
 
 # ---------------------------------------------------------------------------
-echo "==> [6/6] Done."
-cat <<EOF
+echo "==> [5/7] Runner image"
+aws ecr describe-repositories --repository-names "$REPO" --region "$REGION" >/dev/null 2>&1 ||
+  aws ecr create-repository --repository-name "$REPO" --region "$REGION" >/dev/null
+aws ecr get-login-password --region "$REGION" | docker login --username AWS --password-stdin "$REGISTRY"
+# amd64 even on an Apple Silicon Mac
+docker build --provenance=false --sbom=false --platform linux/amd64 \
+  --build-arg "PACKAGES=${PACKAGES}" -t "$IMAGE" runner-lambda/
+docker push "$IMAGE"
 
-======================================================================
-Deploy complete. Two steps remain - they are console/console-adjacent
-by design, because they are decisions, not defaults:
+# ---------------------------------------------------------------------------
+echo "==> [6/7] Runner"
+exists() { aws lambda get-function --function-name "$1" --region "$REGION" >/dev/null 2>&1; }
+settled() { aws lambda wait function-updated --function-name "$1" --region "$REGION"; }
 
-1. VPC-LOCK THE RUNNER (the second half of the sandbox)
-   Lambda console -> ${RUNNER_FN} -> Configuration -> VPC -> Edit.
-   Attach a VPC with a PRIVATE SUBNET THAT HAS NO INTERNET ROUTE
-   (no NAT gateway, no route to an IGW). The IAM role already denies
-   every AWS API; this denies the network itself, so participant code
-   cannot exfiltrate the dataset or phone home even if it tries.
-   (Note: a Lambda in a VPC loses outbound internet by default here -
-   that is the point. The runner needs nothing off-box.)
+# isolation can only be chosen when the function is created
+if exists "$RUNNER"; then
+  NOW="$(aws lambda get-function-configuration --function-name "$RUNNER" --region "$REGION" \
+    --query TenancyConfig.TenantIsolationMode --output text)"
+  if [ "$NOW" != "$ISOLATION" ]; then
+    echo "    isolation changed, so the runner is being replaced"
+    aws lambda delete-function --function-name "$RUNNER" --region "$REGION" >/dev/null
+    while exists "$RUNNER"; do sleep 3; done
+  fi
+fi
+RUNNER_SETTINGS=(--memory-size "$RUNNER_MEMORY" --timeout "$RUNNER_TIMEOUT"
+  --role "arn:aws:iam::${ACCOUNT}:role/${RUNNER_ROLE}"
+  --vpc-config "SubnetIds=${SUBNETS},SecurityGroupIds=${SG}")
+if exists "$RUNNER"; then
+  aws lambda update-function-configuration --function-name "$RUNNER" \
+    "${RUNNER_SETTINGS[@]}" --region "$REGION" >/dev/null
+  settled "$RUNNER"
+  aws lambda update-function-code --function-name "$RUNNER" --image-uri "$IMAGE" --region "$REGION" >/dev/null
+else
+  if [ "$ISOLATION" != "None" ]; then
+    RUNNER_SETTINGS+=(--tenancy-config "TenantIsolationMode=${ISOLATION}")
+  fi
+  aws lambda create-function --function-name "$RUNNER" --package-type Image \
+    --code "ImageUri=${IMAGE}" "${RUNNER_SETTINGS[@]}" --region "$REGION" >/dev/null
+  aws lambda wait function-active --function-name "$RUNNER" --region "$REGION"
+fi
+settled "$RUNNER"
 
-2. DEPLOY THE SUBMISSION SERVICE (submission-service/)
-   Just run ./deploy-web.sh - it puts the service on ECS Fargate with
-   a public IP, using ${SUBMISSION_ROLE} (invoke grader ONLY) and
-   env GRADER_FUNCTION_NAME=${GRADER_FN}, and prints the URL.
-   The competition runs OPEN: the page's team-name field is trusted
-   as-is. Fine for an in-person event; not for the open internet.
+# ---------------------------------------------------------------------------
+echo "==> [7/7] Grader"
+# Lambda's built-in boto3 can be too old to know about isolation, so bring our own
+python3 -m pip install --quiet --quiet --no-warn-conflicts --disable-pip-version-check --root-user-action ignore --target "$TMP/libraries" "boto3>=1.41"
+python3 tools/package_grader.py "$TMP/grader.zip" "$TMP/libraries"
+GRADER_SETTINGS=(--memory-size 1024 --timeout "$GRADER_TIMEOUT"
+  --role "arn:aws:iam::${ACCOUNT}:role/${GRADER_ROLE}"
+  --environment "Variables={RUNNER_FUNCTION_NAME=${RUNNER},TEAMS_TABLE=${TEAMS},SUBMISSIONS_TABLE=${SUBMISSIONS},BUCKET=${BUCKET}}")
+if exists "$GRADER"; then
+  aws lambda update-function-configuration --function-name "$GRADER" \
+    "${GRADER_SETTINGS[@]}" --region "$REGION" >/dev/null
+  settled "$GRADER"
+  aws lambda update-function-code --function-name "$GRADER" \
+    --zip-file "fileb://${TMP}/grader.zip" --region "$REGION" >/dev/null
+else
+  aws lambda create-function --function-name "$GRADER" --runtime python3.12 \
+    --handler lambda_function.handler --zip-file "fileb://${TMP}/grader.zip" \
+    "${GRADER_SETTINGS[@]}" --region "$REGION" >/dev/null
+  aws lambda wait function-active --function-name "$GRADER" --region "$REGION"
+fi
+settled "$GRADER"
 
-TEST THE GRADER NOW (once dataset.csv is deployed), from the repo root:
-
-  PAYLOAD=\$(python3 -c '
-import base64, json
-files = [{"name": n, "b64": base64.b64encode(open("examples/" + n, "rb").read()).decode()}
-         for n in ("main.py", "coefficients.json")]
-print(json.dumps({"team": "smoke-test", "files": files}))
-')
-  aws lambda invoke \\
-    --function-name ${GRADER_FN} \\
-    --region ${REGION} \\
-    --cli-binary-format raw-in-base64-out \\
-    --payload "\$PAYLOAD" \\
-    /tmp/grader-result.json && cat /tmp/grader-result.json
-
-  Expect a JSON body with team, score, new_best, mse, runtime_s,
-  peak_memory_mb, submission_bytes.
-
-To tear everything this script created down: ./killall.sh
-======================================================================
-EOF
+echo "==> Done. Next, run ./deploy-web.sh to put the website up."

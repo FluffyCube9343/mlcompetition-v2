@@ -3,112 +3,186 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Competition Submissions</title>
+<title>{{ c.title }}</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600&display=swap">
 <style>
-  /* Plain, readable, no framework - easy for students to hack on. */
+  :root { --ink: #14213d; --line: #b9bfcc; --go: #b84700; --bad: #a3161a; }
   * { box-sizing: border-box; }
-  body {
-    font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-    background: #0f172a; color: #e2e8f0;
-    display: flex; justify-content: center; padding: 40px 16px;
-  }
-  main { width: 100%; max-width: 560px; }
-  h1 { font-size: 1.4rem; margin: 0 0 4px; }
-  .sub { color: #94a3b8; font-size: .9rem; margin-bottom: 24px; }
-  .card {
-    background: #1e293b; border: 1px solid #334155;
-    border-radius: 12px; padding: 24px;
-  }
-  label { display: block; font-size: .85rem; color: #94a3b8; margin: 16px 0 6px; }
-  input[type=text] {
-    width: 100%; padding: 10px 12px; border-radius: 8px;
-    border: 1px solid #475569; background: #0f172a; color: #e2e8f0;
-    font-size: .95rem;
-  }
-  input[type=file] {
-    width: 100%; padding: 12px; border-radius: 8px;
-    border: 1px dashed #475569; background: #0f172a; color: #94a3b8;
-  }
-  button {
-    margin-top: 20px; width: 100%; padding: 12px;
-    border: 0; border-radius: 8px; font-size: 1rem; font-weight: 600;
-    background: #38bdf8; color: #0f172a; cursor: pointer;
-  }
-  button:disabled { opacity: .5; cursor: wait; }
-  #result {
-    margin-top: 20px; padding: 16px; border-radius: 8px;
-    background: #0f172a; border: 1px solid #334155;
-    font-family: ui-monospace, Menlo, Consolas, monospace;
-    font-size: .85rem; white-space: pre-wrap; display: none;
-  }
-  #result.error { border-color: #f87171; color: #fca5a5; }
-  #result.ok { border-color: #4ade80; }
-  .hint { font-size: .8rem; color: #64748b; margin-top: 6px; }
+  body { margin: 0; border-top: 8px solid var(--ink); background: #fff; color: var(--ink);
+         font: 17px/1.5 Archivo, Arial, sans-serif; }
+  main { max-width: 1000px; margin: 0 auto; padding: 32px 20px 64px; }
+  h1 { font-size: 36px; line-height: 1.1; margin: 0 0 12px; }
+  h2 { font-size: 20px; margin: 0; padding-bottom: 6px; border-bottom: 2px solid var(--ink); }
+  h3 { font-size: 17px; margin: 18px 0 4px; }
+  p { margin: 10px 0; max-width: 62ch; }
+  .columns { display: grid; grid-template-columns: 1fr 1fr; gap: 40px 48px; margin-top: 32px; }
+  .columns > div { min-width: 0; }
+  section + section { margin-top: 36px; }
+  ul { margin: 4px 0; padding-left: 22px; }
+  li, td, #message { overflow-wrap: anywhere; }
+  code, pre { font-family: "Courier New", Courier, monospace; font-weight: bold; }
+  pre { margin: 10px 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 16px; }
+  table { width: 100%; border-collapse: collapse; }
+  td { padding: 9px 8px; border-bottom: 1px solid var(--line); }
+  td:first-child { padding-left: 8px; }
+  td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
+  #board td:first-child { width: 48px; }
+  #board td:last-child { white-space: nowrap; }
+  .mine td { background: #fff0e0; font-weight: 600; }
+  label { display: block; margin: 14px 0 4px; }
+  input { width: 100%; padding: 10px; border: 1px solid var(--ink); border-radius: 0;
+          background: #fff; color: var(--ink); font: inherit; }
+  button { margin-top: 18px; padding: 11px 26px; border: 0; background: var(--go); color: #fff;
+           font: inherit; font-weight: 600; cursor: pointer; }
+  button:disabled { background: #5b6275; cursor: wait; }
+  :focus-visible { outline: 3px solid #3f7fd0; outline-offset: 2px; }
+  #message { white-space: pre-wrap; }
+  #message.bad { color: var(--bad); }
+  @media (max-width: 760px) { .columns { grid-template-columns: 1fr; } h1 { font-size: 30px; }
+                              .first { order: -1; } }
 </style>
 </head>
 <body>
 <main>
-  <h1>Competition Submissions</h1>
-  <p class="sub">Upload your solution. <b>main.py</b> is the entry point - it can
-     open the other files you upload by their plain name
-     (e.g. <code>open("weights.h5")</code>).</p>
+  <h1>{{ c.title }}</h1>
+  {% if c.description %}<p>{{ c.description }}</p>{% endif %}
 
-  <form id="f" class="card">
-    <label for="team">Team / submission name</label>
-    <input type="text" id="team" name="team" placeholder="team-alpha" required>
-
-    <label for="files">Files (must include main.py)</label>
-    <input type="file" id="files" name="files" multiple required>
-    <div class="hint">
-      main.py plus any files it needs: weights (.safetensors, .onnx, .h5),
-      helper .py modules, small data files. Pickle (.pkl/.pickle/.joblib) is refused.
+  <div class="columns">
+    <div>
+      <section>
+        <h2>What to send</h2>
+        {% for s in c.steps %}
+        <p>Send a <code>{{ s.file }}</code> with a function called <code>{{ s.call }}</code>.
+          {% if s.gets_from %}We call it once for each dictionary your <code>{{ s.gets_from }}</code> returned,
+          {% else %}We call it once for each {{ s.item }}, with the {{ s.item }} as a dictionary,
+          {% endif %}and it should return a dictionary too.</p>
+        <h3>What <code>{{ s.call }}</code> gets</h3>
+        <ul>{% for key, about in s.gets.items() %}
+          <li><code>{{ key }}</code>{% if about %}: {{ about }}{% endif %}</li>{% endfor %}
+        </ul>
+        {% if s.example %}<p>The input will be given as, for example:</p>
+<pre>{{ s.example }}</pre>{% endif %}
+        <h3>What it should return</h3>
+        <ul>{% for key, about in s.returns.items() %}
+          <li><code>{{ key }}</code>{% if about %}: {{ about }}{% endif %}</li>{% endfor %}
+        </ul>
+<pre># {{ s.file }}
+def {{ s.call }}({{ s.item }}):
+    return { {%- for key in s.returns %}"{{ key }}": ...{% if not loop.last %}, {% endif %}{% endfor -%} }</pre>
+        {% endfor %}
+        <p>Your code can run for up to {{ c.runner.seconds }} seconds and use up to {{ c.runner.memory_mb }} MB
+          of memory{% if c.steps|length > 1 %} in each step{% endif %}, and it won't have internet access.
+          {% if c.runner.packages %}You can import {{ c.runner.packages|join(", ") }}.{% endif %}</p>
+        <p>You can send up to {{ c.upload.max_files }} files, {{ c.upload.max_mb }} MB in total, as long as
+          they're {{ c.upload.allow|join(", ") }}. Your code can open them by name.</p>
+      </section>
     </div>
 
-    <button id="go" type="submit">Submit &amp; score</button>
-    <div id="result"></div>
-  </form>
+    <div class="first">
+      <section>
+        <h2>Submit</h2>
+        <form id="form">
+          <label for="team">Team name</label>
+          <input id="team" name="team" maxlength="40" autocomplete="off" required>
+          <label for="files">Files, including {{ needed|join(" and ") }}</label>
+          <input id="files" name="files" type="file" multiple required accept="{{ c.upload.allow|join(',') }}">
+          <button id="send">Submit</button>
+        </form>
+        <p>You can submit {% if c.submissions.every_minutes %}every {{ c.submissions.every_minutes }} minutes, {% endif -%}
+          up to {{ c.submissions.max_total }} times. Only submissions that get a score count toward the {{ c.submissions.max_total }}.</p>
+        <p id="message" role="status"></p>
+        <table id="result"></table>
+      </section>
+      <section>
+        <h2>Leaderboard</h2>
+        <table id="board"></table>
+        <p id="empty">Loading scores.</p>
+      </section>
+    </div>
+  </div>
 </main>
 
 <script>
-const form = document.getElementById("f");
-const btn = document.getElementById("go");
-const out = document.getElementById("result");
+const $ = id => document.getElementById(id);
+const total = {{ c.submissions.max_total }};
+const number = n => Number(n.toPrecision(4)).toString();
 
-form.addEventListener("submit", async (e) => {
-  e.preventDefault();
-  btn.disabled = true;
-  btn.textContent = "Scoring - this can take a minute...";
-  out.style.display = "block";
-  out.className = "";
-  out.textContent = "Uploading and running your code...";
+function row(table, cells, mine) {
+  const tr = table.insertRow();
+  if (mine) tr.className = "mine";
+  for (const text of cells) tr.insertCell().textContent = text;
+}
 
-  const data = new FormData();
-  data.append("team", document.getElementById("team").value);
-  for (const f of document.getElementById("files").files) {
-    data.append("files", f, f.name);
-  }
+function say(text, bad) {
+  $("message").textContent = text;
+  $("message").className = bad ? "bad" : "";
+}
 
+function remember(team) { try { localStorage.setItem("team", team); } catch {} }
+try { $("team").value = localStorage.getItem("team") || ""; } catch {}
+
+async function loadBoard() {
   try {
-    const resp = await fetch("/submit", { method: "POST", body: data });
-    const body = await resp.json();
-    if (!resp.ok) {
-      out.className = "error";
-      out.textContent = "Error: " + (body.error || resp.statusText)
-        + (body.detail ? "\n" + JSON.stringify(body.detail, null, 2) : "");
-    } else {
-      out.className = "ok";
-      out.textContent =
-        (body.new_best ? "NEW BEST SCORE!\n\n" : "Score recorded (your best is kept).\n\n")
-        + JSON.stringify(body, null, 2);
-    }
-  } catch (err) {
-    out.className = "error";
-    out.textContent = "Network error: " + err;
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "Submit & score";
+    const reply = await fetch("/leaderboard");
+    if (!reply.ok) throw 0;
+    const rows = await reply.json();
+    const mine = $("team").value.trim();
+    $("board").replaceChildren();
+    let place = 0;
+    rows.forEach((r, i) => {
+      if (i === 0 || r.score !== rows[i - 1].score) place = i + 1;  // ties share a place
+      row($("board"), [place, r.team, number(r.score)], r.team === mine);
+    });
+    $("empty").textContent = rows.length ? "" : "Nobody has a score yet.";
+  } catch {
+    $("empty").textContent = "The scores couldn't be loaded. We'll try again in a moment.";
   }
+}
+
+function show(r) {
+  if (r.status === "scored") {
+    say(r.new_best ? `You scored ${number(r.score)}, which is your best so far.`
+                   : `You scored ${number(r.score)}. Your best is still ${number(r.best)}.`);
+    for (const [key, value] of Object.entries(r.details)) {
+      const label = key.replaceAll("_", " ");
+      row($("result"), [label[0].toUpperCase() + label.slice(1),
+        typeof value === "number" ? number(value) : typeof value === "string" ? value : JSON.stringify(value)]);
+    }
+    row($("result"), ["Time", `${number(r.seconds)} s`]);
+    row($("result"), ["Memory", `${Math.round(r.memory_mb)} MB`]);
+    row($("result"), ["Submissions left", `${r.left} of ${total}`]);
+  } else if (r.status === "failed") {
+    say(`This didn't get a score: ${r.error}\nIt doesn't count toward your ${total}.`, true);
+  } else if (r.error) {
+    say(r.error, true);
+  } else {
+    say("Something broke on our end, so this one doesn't count. If it keeps happening, show an organizer "
+      + (r.id ? `this ID: ${r.id}` : "this message."), true);
+  }
+}
+
+$("form").addEventListener("submit", async e => {
+  e.preventDefault();
+  const data = new FormData($("form"));
+  $("team").value = $("team").value.trim();
+  remember($("team").value);
+  $("result").replaceChildren();
+  $("send").disabled = true;
+  $("send").textContent = "Running";
+  say("Running your code, which can take a minute or so.");
+  try {
+    const reply = await fetch("/submit", { method: "POST", body: data });
+    show(await reply.json());
+  } catch {
+    say("The connection dropped. Your submission may still be running, so check the leaderboard before you try again.", true);
+  }
+  $("send").disabled = false;
+  $("send").textContent = "Submit";
+  loadBoard();
 });
+
+loadBoard();
+setInterval(loadBoard, 30000);
 </script>
 </body>
 </html>

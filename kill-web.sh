@@ -5,7 +5,7 @@
 # Deletes: the ECS service + cluster, task definition revisions, the web
 # ECR repo, the security group, the log group, and the execution role.
 # It does NOT touch anything deploy.sh created: the Lambdas, the scores
-# table, and the submission role all survive, so redeploying the web tier
+# tables, the uploads and the submission role all survive, so redeploying the web tier
 # later is just ./deploy-web.sh again.
 #
 # Destroys no data - the leaderboard lives in DynamoDB, not here - so no
@@ -16,6 +16,7 @@
 #   REGION=us-west-2 ./kill-web.sh
 
 set -euo pipefail
+export AWS_PAGER=""
 cd "$(dirname "$0")"
 
 REGION="${REGION:-us-east-1}"
@@ -135,4 +136,4 @@ else
   echo "    ${EXEC_ROLE} not found - skipping"
 fi
 
-echo "==> Web tier down. Lambdas, scores table, and submission role untouched."
+echo "==> Web tier down. The grader, runner, scores and uploads are untouched."

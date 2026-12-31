@@ -1,27 +1,32 @@
-#submission service: serves the page, validates uploads, invokes the grader
+# The website. Shows the page, checks uploads, saves them to S3 and asks the grader
+# to score them. Everything about the competition comes from the COMPETITION setting,
+# which is the output of: python3 tools/config.py --json
+#
+# It can add files to S3, call the grader and read the teams table. Nothing else.
 
-import base64
 import json
 import os
 import re
+import uuid
 
 import boto3
-from flask import Flask, jsonify, request, send_file
+from botocore.config import Config
+from flask import Flask, jsonify, render_template, request
 
-app = Flask(__name__)
+RULES = json.loads(os.environ["COMPETITION"])
+UPLOAD = RULES["upload"]
+NEEDED = list(dict.fromkeys(s["file"] for s in RULES["steps"]))
+FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+REGION = os.environ.get("AWS_REGION", "us-east-1")
 
-GRADER_FUNCTION_NAME = os.environ["GRADER_FUNCTION_NAME"]
+app = Flask(__name__, template_folder=os.path.dirname(os.path.abspath(__file__)))
+app.config["MAX_CONTENT_LENGTH"] = int(UPLOAD["max_mb"] * 1048576) + 1048576
 
-ENTRY_POINT = "main.py"      # the contract: this file is what gets executed
-MAX_FILES = 20               # limit files to avoid blowing up storage cost
-MAX_FILE_BYTES = 3 * 1024 * 1024
-MAX_TOTAL_BYTES = 4 * 1024 * 1024  # dataset + files must fit one 6MB Lambda payload
-
-REFUSED_EXTENSIONS = {".pkl", ".pickle", ".joblib"}  # pickle is code execution
-
-_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")  # flat names only: no folders, no traversal
-
-_lambda = boto3.client("lambda")
+s3 = boto3.client("s3", region_name=REGION)
+dynamo = boto3.client("dynamodb", region_name=REGION)
+# wait for slow submissions, and never send one twice
+grader = boto3.client("lambda", region_name=REGION,
+                      config=Config(read_timeout=900, retries={"total_max_attempts": 1}))
 
 
 @app.get("/health")
@@ -30,81 +35,91 @@ def health():
 
 
 @app.get("/")
-def index():
-    return send_file(os.path.join(os.path.dirname(__file__), "index.html"))
+def page():
+    return render_template("index.html", c=RULES, needed=NEEDED)
 
 
-def _validate_files(storage_list):  #returns (files, error); files is a list of {"name", "bytes"} dicts
-    if not storage_list:
-        return None, "no files uploaded"
-    if len(storage_list) > MAX_FILES:
-        return None, f"too many files (max {MAX_FILES})"
+@app.get("/leaderboard")
+def leaderboard():
+    rows, start = [], {}
+    while start is not None:
+        reply = dynamo.query(
+            TableName=os.environ["TEAMS_TABLE"], KeyConditionExpression="competition = :c",
+            ExpressionAttributeValues={":c": {"S": RULES["name"]}}, **start)
+        rows += [{"team": r["team"]["S"], "score": float(r["best_score"]["N"])}
+                 for r in reply["Items"] if "best_score" in r]
+        last = reply.get("LastEvaluatedKey")
+        start = {"ExclusiveStartKey": last} if last else None
+    rows.sort(key=lambda r: r["score"], reverse=RULES["scoring"]["best"] == "highest")
+    return jsonify(rows)
 
-    files = []
-    seen = set()
-    total = 0
-    for storage in storage_list:
-        name = storage.filename or ""
-        if not _NAME_RE.match(name):
-            return None, f"bad filename {name!r} - use a plain file name, no folders"
-        if name in seen:
-            return None, f"duplicate file: {name}"
-        seen.add(name)
-        ext = os.path.splitext(name)[1].lower()
-        if ext in REFUSED_EXTENSIONS:
-            return None, (
-                f"{name} is a pickle file, which is refused - pickle can run "
-                "arbitrary code at load time. Export weights as .safetensors, "
-                ".onnx, or .h5 instead."
-            )
-        data = storage.read()
-        if not data:
-            return None, f"{name} is empty"
-        if len(data) > MAX_FILE_BYTES:
-            return None, f"{name} is too large (max {MAX_FILE_BYTES} bytes per file)"
-        total += len(data)
-        files.append({"name": name, "bytes": data})
 
-    if ENTRY_POINT not in seen:
-        return None, f"{ENTRY_POINT} is required - it is the entry point we run"
-    if total > MAX_TOTAL_BYTES:
-        return None, (
-            f"total upload too large ({total} bytes, max {MAX_TOTAL_BYTES}) - "
-            "everything must fit in one Lambda payload"
-        )
+def problem(message, status=400):
+    return jsonify({"status": "refused", "error": message}), status
+
+
+@app.errorhandler(413)
+def too_big(_):
+    return problem(f"Your files add up to more than {UPLOAD['max_mb']} MB.", 413)
+
+
+@app.errorhandler(500)
+def broken(_):
+    return jsonify({"status": "our_error"}), 500
+
+
+def read_files(uploads):
+    """Returns ({name: bytes}, None), or (None, what's wrong)."""
+    files = {}
+    for u in uploads:
+        name = u.filename or ""
+        if not FILE_NAME.fullmatch(name):
+            return None, f"Rename {name!r} so it only has letters, digits, dots, dashes and underscores."
+        if name in files:
+            return None, f"You added {name} twice."
+        if os.path.splitext(name)[1].lower() not in UPLOAD["allow"]:
+            return None, f"{name} isn't a file type we accept. You can send {', '.join(UPLOAD['allow'])}."
+        files[name] = u.read()
+    if len(files) > UPLOAD["max_files"]:
+        return None, f"You can send up to {UPLOAD['max_files']} files."
+    missing = [n for n in NEEDED if n not in files]
+    if missing:
+        return None, f"You still need to add {' and '.join(missing)}."
+    if sum(map(len, files.values())) > UPLOAD["max_mb"] * 1048576:
+        return None, f"Your files add up to more than {UPLOAD['max_mb']} MB."
     return files, None
 
 
 @app.post("/submit")
 def submit():
-    # open competition: the team name comes from the form as-is
-    team = (request.form.get("team") or "").strip()
-    if not team:
-        return jsonify({"error": "team name is required"}), 400
+    team = " ".join((request.form.get("team") or "").split())
+    if not team or len(team) > 40 or not team.isprintable():
+        return problem("Enter a team name of up to 40 characters.")
+    files, wrong = read_files(request.files.getlist("files"))
+    if wrong:
+        return problem(wrong)
 
-    files, error = _validate_files(request.files.getlist("files"))
-    if error:
-        return jsonify({"error": error}), 400
-
-    # base64 because the Lambda payload is JSON, not bytes
-    event = {
-        "team": team,
-        "files": [
-            {"name": f["name"], "b64": base64.b64encode(f["bytes"]).decode()}
-            for f in files
-        ],
-    }
-
-    response = _lambda.invoke(
-        FunctionName=GRADER_FUNCTION_NAME,
-        InvocationType="RequestResponse",
-        Payload=json.dumps(event).encode(),
-    )
-    result = json.loads(response["Payload"].read())
-    if response.get("FunctionError"):
-        return jsonify({"error": "grading failed", "detail": result}), 502
+    id = uuid.uuid4().hex
+    try:
+        for name, data in files.items():
+            s3.put_object(Bucket=os.environ["BUCKET"], Key=f"submissions/{id}/files/{name}", Body=data)
+        reply = grader.invoke(FunctionName=os.environ["GRADER_FUNCTION_NAME"], Payload=json.dumps({
+            "id": id, "team": team, "files": sorted(files), "ip": request.remote_addr or "",
+            "browser": request.headers.get("User-Agent", "")}).encode())
+        result = json.loads(reply["Payload"].read())
+        if reply.get("FunctionError"):
+            raise RuntimeError(result)
+        row = dynamo.get_item(
+            TableName=os.environ["TEAMS_TABLE"], ConsistentRead=True,
+            Key={"competition": {"S": RULES["name"]}, "team": {"S": team}}).get("Item", {})
+    except Exception:
+        app.logger.exception("submission %s broke", id)
+        return jsonify({"status": "our_error", "id": id}), 502
+    if "best_score" in row:
+        result["best"] = float(row["best_score"]["N"])
+    result["left"] = max(0, RULES["submissions"]["max_total"] - int(row.get("used", {}).get("N", 0)))
     return jsonify(result)
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=8080)  # local dev only; the container runs gunicorn
+    app.run(port=8080)
