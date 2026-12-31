@@ -31,6 +31,7 @@ steps:
     # describe:   # optional, explains the columns of `in` on the website
     #   param1: what param1 is
 
+#The exponential parameters!
 scoring:
   script: grader-lambda/score.py
   best: lowest  # or highest
@@ -38,6 +39,6 @@ scoring:
     per_error: 50 #0.02 (of 1) error doubles
     per_second: 0.25 #4 seconds to double
     per_memory_gb: 10.24 #100 mb to double
-    per_upload_mb: 0.1 #1 MB to double
+    per_upload_mb: 1 #1 MB to double
 
 #scoring determined on good linear model > good scikit model > mediocre linear model > guessing
