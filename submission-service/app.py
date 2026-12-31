@@ -20,6 +20,7 @@ FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 REGION = os.environ.get("AWS_REGION", "us-east-1")
 
 app = Flask(__name__, template_folder=os.path.dirname(os.path.abspath(__file__)))
+app.json.sort_keys = False  # show score.py's details in the order it gives them
 app.config["MAX_CONTENT_LENGTH"] = int(UPLOAD["max_mb"] * 1048576) + 1048576
 
 s3 = boto3.client("s3", region_name=REGION)

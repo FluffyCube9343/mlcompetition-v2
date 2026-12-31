@@ -19,14 +19,17 @@ def score(sub):
         count += 1
     mse = total / count
 
-    # Everything goes in the exponent, so even a perfect model pays for its resources.
+    # Each of these adds to the exponent, so even a perfect model pays for its resources.
     # The best possible score is 1, and each extra point doubles it.
-    resources = (
-        sub.settings["per_second"] * sub.seconds
-        + sub.settings["per_memory_gb"] * sub.memory_mb / 1024
-        + sub.settings["per_upload_mb"] * sub.upload_mb
-    )
-    points = sub.settings["per_error"] * mse + resources
-    if points > 300:
+    points = {
+        "error": sub.settings["per_error"] * mse,
+        "time": sub.settings["per_second"] * sub.seconds,
+        "memory": sub.settings["per_memory_gb"] * sub.memory_mb / 1024,
+        "upload": sub.settings["per_upload_mb"] * sub.upload_mb,
+    }
+    total = sum(points.values())
+    if total > 300:
         raise ValueError("the predictions are too far off to give a score")
-    return {"score": 2 ** points, "error": mse, "penalty": 2 ** resources}
+    # the website shows each penalty next to its row; multiplied together they make the score
+    return {"score": 2 ** total, "error": mse,
+            "penalties": {name: 2 ** p for name, p in points.items()}}

@@ -25,7 +25,7 @@
   table { width: 100%; border-collapse: collapse; }
   td { padding: 9px 8px; border-bottom: 1px solid var(--line); }
   td:first-child { padding-left: 8px; }
-  td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
+  td:last-child, #result td + td { text-align: right; font-variant-numeric: tabular-nums; }
   #board td:first-child { width: 48px; }
   #board td:last-child { white-space: nowrap; }
   .mine td { background: #fff0e0; font-weight: 600; }
@@ -97,6 +97,7 @@ def {{ s.call }}({{ s.item }}):
           up to {{ c.submissions.max_total }} times. Only submissions that get a score count toward the {{ c.submissions.max_total }}.</p>
         <p id="message" role="status"></p>
         <table id="result"></table>
+        <p id="left"></p>
       </section>
       <section>
         <h2>Leaderboard</h2>
@@ -148,14 +149,20 @@ function show(r) {
   if (r.status === "scored") {
     say(r.new_best ? `You scored ${number(r.score)}, which is your best so far.`
                    : `You scored ${number(r.score)}. Your best is still ${number(r.best)}.`);
-    for (const [key, value] of Object.entries(r.details)) {
+    const { penalties, ...details } = r.details;  // penalties are optional, see score.py
+    const line = (label, value, key) => row($("result"),
+      penalties ? [label, value, key in penalties ? `× ${number(penalties[key])}` : ""] : [label, value]);
+    if (penalties) row($("result"), ["", "Yours", "Penalty"]);
+    for (const [key, value] of Object.entries(details)) {
       const label = key.replaceAll("_", " ");
-      row($("result"), [label[0].toUpperCase() + label.slice(1),
-        typeof value === "number" ? number(value) : typeof value === "string" ? value : JSON.stringify(value)]);
+      line(label[0].toUpperCase() + label.slice(1),
+        typeof value === "number" ? number(value) : typeof value === "string" ? value : JSON.stringify(value), key);
     }
-    row($("result"), ["Time", `${number(r.seconds)} s`]);
-    row($("result"), ["Memory", `${Math.round(r.memory_mb)} MB`]);
-    row($("result"), ["Submissions left", `${r.left} of ${total}`]);
+    line("Time", `${number(r.seconds)} s`, "time");
+    line("Memory", `${Math.round(r.memory_mb)} MB`, "memory");
+    line("Upload size", r.upload_mb < 0.1 ? `${number(r.upload_mb * 1000)} KB` : `${number(r.upload_mb)} MB`, "upload");
+    if (penalties) row($("result"), ["Net penalty (your score)", "", number(r.score)], true);
+    $("left").textContent = `You have ${r.left} of ${total} submissions left.`;
   } else if (r.status === "failed") {
     say(`This didn't get a score: ${r.error}\nIt doesn't count toward your ${total}.`, true);
   } else if (r.error) {
@@ -172,6 +179,7 @@ $("form").addEventListener("submit", async e => {
   $("team").value = $("team").value.trim();
   remember($("team").value);
   $("result").replaceChildren();
+  $("left").textContent = "";
   $("send").disabled = true;
   $("send").textContent = "Running";
   say("Running your code, which can take a minute or so.");
