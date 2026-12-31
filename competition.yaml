@@ -28,6 +28,9 @@ steps:
     out: predictions # dictionary name for the results... always a dictionary
     returns:  #must have these keys. [prediction] works too, without descriptions
       prediction: your guess for the fifth number
+    # optional, the first row of each is shown on the website as an example
+    example_in: data/train/train_inputs.csv
+    example_out: data/train/train_answers.csv
     # describe:   # optional, explains the columns of `in` on the website
     #   param1: what param1 is
 

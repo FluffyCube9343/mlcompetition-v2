@@ -68,6 +68,9 @@
         <ul>{% for key, about in s.returns.items() %}
           <li><code>{{ key }}</code>{% if about %}: {{ about }}{% endif %}</li>{% endfor %}
         </ul>
+        {% if s.returns_example %}<p>The output should be given as, for example:</p>
+<pre>{{ s.returns_example }}</pre>
+        <p>So your file looks like this:</p>{% endif %}
 <pre># {{ s.file }}
 def {{ s.call }}({{ s.item }}):
     return { {%- for key in s.returns %}"{{ key }}": ...{% if not loop.last %}, {% endif %}{% endfor -%} }</pre>

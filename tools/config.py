@@ -67,8 +67,7 @@ def as_python(value):
 
 def example(item):
     parts = [f'{json.dumps(k, ensure_ascii=False)}: {as_python(v)}' for k, v in item.items()]
-    line = "{" + ", ".join(parts) + "}"
-    return line if len(line) <= 40 else "{\n" + "".join(f"    {p},\n" for p in parts) + "}"
+    return "{\n" + "".join(f"    {p},\n" for p in parts) + "}"
 
 
 def from_csv(value):  # the same rule as runner-lambda/wrapper.py
@@ -96,6 +95,13 @@ def first_input(path, name):
             keys = list(first)
     check(keys and all(keys), f"{name} has an empty column name, or no columns")
     return first
+
+
+def example_file(root, source, name):
+    check(isinstance(source, str) and PATH.fullmatch(source) and source.startswith("data/")
+          and source.endswith((".csv", ".json")), f"{name} must be a .csv or .json file in data/")
+    check((root / source).is_file(), f"{name}: can't find {source}")
+    return first_input(root / source, source)
 
 
 def load(root=ROOT):
@@ -129,7 +135,7 @@ def load(root=ROOT):
     steps, made = [], {}
     for i, _ in enumerate(raw["steps"], 1):
         s = section({f"step {i}": raw["steps"][i - 1]}, f"step {i}",
-                    ["file", "call", "in", "out", "returns"], ["describe"])
+                    ["file", "call", "in", "out", "returns"], ["describe", "example_in", "example_out"])
         check(isinstance(s["file"], str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*\.py", s["file"]),
               f"step {i}: file must be a .py file name")
         check(isinstance(s["call"], str) and s["call"].isidentifier(),
@@ -152,10 +158,22 @@ def load(root=ROOT):
         unknown = [k for k in told if k not in keys]
         check(not unknown, f"step {i}: describe mentions {', '.join(unknown)}, but {source} "
                            f"only has {', '.join(keys)}")
+        if "example_in" in s:
+            shown = example_file(root, s["example_in"], f"step {i}: example_in")
+            check(set(shown) == set(keys), f"step {i}: {s['example_in']} has different columns from {source}")
+            sample = example(shown)
+        returned = ""
+        if "example_out" in s:
+            shown = example_file(root, s["example_out"], f"step {i}: example_out")
+            if len(shown) == len(returns) == 1:  # an answers file can call its one column something else
+                shown = dict(zip(returns, shown.values()))
+            check(set(returns) <= set(shown), f"step {i}: {s['example_out']} doesn't have every key in returns")
+            returned = example({k: shown[k] for k in returns})
         made[s["out"]] = {"returns": returns, "call": s["call"]}
         steps.append({"file": s["file"], "call": s["call"], "in": source, "out": s["out"],
                       "returns": returns, "gets": {k: told.get(k, "") for k in keys},
-                      "example": sample, "gets_from": origin, "item": "row" if str(source).endswith(".csv") else "item"})
+                      "example": sample, "returns_example": returned, "gets_from": origin,
+                      "item": "row" if str(source).endswith(".csv") else "item"})
     longest = len(steps) * (runner["seconds"] + START_SECONDS) + 60
     check(longest <= 900, f"{len(steps)} steps of {runner['seconds']} seconds could take {longest} "
                           "seconds, and AWS stops the grader at 900")
