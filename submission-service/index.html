@@ -57,12 +57,14 @@
           {% else %}We call it once for each {{ s.item }}, with the {{ s.item }} as a dictionary,
           {% endif %}and it should return a dictionary too.</p>
         <h3>What <code>{{ s.call }}</code> gets</h3>
+        <p>A dictionary with {{ 'this key' if s.gets|length == 1 else 'these keys' }}:</p>
         <ul>{% for key, about in s.gets.items() %}
           <li><code>{{ key }}</code>{% if about %}: {{ about }}{% endif %}</li>{% endfor %}
         </ul>
         {% if s.example %}<p>The input will be given as, for example:</p>
 <pre>{{ s.example }}</pre>{% endif %}
         <h3>What it should return</h3>
+        <p>A dictionary with {{ 'this key' if s.returns|length == 1 else 'these keys' }}:</p>
         <ul>{% for key, about in s.returns.items() %}
           <li><code>{{ key }}</code>{% if about %}: {{ about }}{% endif %}</li>{% endfor %}
         </ul>
