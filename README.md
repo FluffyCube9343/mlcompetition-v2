@@ -67,13 +67,6 @@ python3 tools/config.py                         # checks competition.yaml
 
 Previously this repository used to serve well for ML@UVA's limited resources competition; however, I'm looking to expand this to become more of a general purpose competition hosting.
 
-## Data
 
-For standard kaggle style competitions, data is given as any other competition: train inputs/outputs are given and so are test inputs. Test outputs are hidden for the purpose of answer checking:
-
-```
-data/train/train_inputs.csv     
-data/train/train_answers.csv    
-data/test/test_inputs.csv     
-private/test_answers.csv      
-```
+## File Structure
+Moved to `FILESTRUCTURE.md` because it got too big for here.

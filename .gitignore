@@ -1,6 +1,5 @@
 #ignore the private stuff
-private/
-examples/
+
 
 #mac be like
 .DS_Store
