@@ -60,9 +60,6 @@ python3 tools/config.py                         # checks competition.yaml
 ./deploy-web.sh                                 # website, prints its address
 ```
 
-Then submit `examples/lockdown-check/main.py` on the website. The message it comes back
-with should start with "LOCKED DOWN".
-
 - After changing the YAML, data, answers or `score.py`, run both deploy scripts again.
 - `./kill-web.sh` takes the website down, which is the part that costs money while idle.
 - `./killall.sh` removes the rest but keeps scores and submission history.
